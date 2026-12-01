@@ -13,10 +13,17 @@
  *   TODAYJOB_ENV_FILE=/tmp/collect.env node scripts/collect.mjs
  *
  * Optional environment:
- *   ZHAOPIN_COOKIE       Cookie header from a zhaopin.com browser session.
- *                        With a valid session, the API returns up to 90 rows/page
- *                        and 1000 rows/keyword. Without it, the script falls back
- *                        to the anonymous limit (20 rows/page, 100/keyword).
+ *   TODAYJOB_MODE        "anonymous" (default), "cookie" or "auto".
+ *                        anonymous: never sends a login session. The public
+ *                        endpoint returns 20 rows/page and caps every keyword at
+ *                        100 rows (5 pages), which is what makes the daily run
+ *                        work forever without re-scanning the QR code.
+ *                        cookie: opt in to a ZHAOPIN_COOKIE session
+ *                        (90 rows/page, 1000 rows/keyword) and fall back to
+ *                        anonymous automatically when the session dies.
+ *                        auto: cookie when ZHAOPIN_COOKIE is set, else anonymous.
+ *   ZHAOPIN_COOKIE       Cookie header from a zhaopin.com browser session. Only
+ *                        read when TODAYJOB_MODE is "cookie" or "auto".
  *   TODAYJOB_ENV_FILE    Path to the env config. Defaults to collect.env.
  *   TODAYJOB_CITIES      City set; overrides collect.env. Simple form:
  *                        厦门:682,福州:591. JSON array is also accepted.
@@ -62,7 +69,9 @@ const DEFAULT_LIMITS = {
   maxKeywordsPerJob: 40,
   maxPagesFull: 4,
   maxPagesAnonymous: 5,
-  maxRequestsPerRun: 180,
+  // Anonymous mode spends more requests (20 rows/page instead of 90) to keep
+  // the same per-keyword coverage, so the default budget is a bit higher.
+  maxRequestsPerRun: 300,
   requestDelayMs: 1000,
   requestJitterMs: 250,
   targetCooldownMs: 1500,
@@ -603,6 +612,20 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// One global throttle for every request. Sleeping inside collectTarget missed
+// the transitions (keyword -> keyword, page -> keyword), which let bursts of
+// requests leave back to back and trip the risk control. Throttling here
+// guarantees the configured gap no matter which code path fires next.
+let lastRequestAt = 0;
+async function throttle(limits) {
+  const gap =
+    limits.requestDelayMs +
+    Math.floor(Math.random() * (limits.requestJitterMs + 1));
+  const wait = lastRequestAt ? lastRequestAt + gap - Date.now() : 0;
+  if (wait > 0) await sleep(wait);
+  lastRequestAt = Date.now();
+}
+
 function shanghaiParts(date) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: TIME_ZONE,
@@ -812,28 +835,72 @@ function pageCap(mode, limits) {
   if (Number.isFinite(override) && override > 0) {
     return Math.min(Math.floor(override), 6);
   }
-  return mode === 'full' ? limits.maxPagesFull : limits.maxPagesAnonymous;
+  return mode === 'cookie' ? limits.maxPagesFull : limits.maxPagesAnonymous;
+}
+
+function resolveMode() {
+  const raw = String(process.env.TODAYJOB_MODE || 'anonymous')
+    .trim()
+    .toLowerCase();
+  if (raw === 'anonymous') return 'anonymous';
+  if (raw === 'cookie') {
+    if (!COOKIE) {
+      throw new Error(
+        'TODAYJOB_MODE=cookie 但 ZHAOPIN_COOKIE 为空；去掉该变量或补上 Cookie',
+      );
+    }
+    return 'cookie';
+  }
+  if (raw === 'auto') return COOKIE ? 'cookie' : 'anonymous';
+  throw new Error(
+    `TODAYJOB_MODE 只能是 anonymous / cookie / auto，收到 "${raw}"`,
+  );
 }
 
 function createClient(limits) {
+  const mode = resolveMode();
+  const client = {
+    mode,
+    cookie: '',
+    at: '',
+    rt: '',
+    cookieStatus: 'not-used',
+    cookieFallbackReason: '',
+    pageSize: 20,
+    maxPages: pageCap('anonymous', limits),
+    checked: true,
+    requests: 0,
+  };
+
+  if (mode === 'anonymous') {
+    if (COOKIE) {
+      client.cookieFallbackReason =
+        '已配置 ZHAOPIN_COOKIE，但当前为匿名模式（TODAYJOB_MODE=anonymous），不使用登录态';
+    }
+    return client;
+  }
+
   const jar = cookieMap(COOKIE);
   const at = jar.get('at') || '';
   const rt = jar.get('rt') || '';
-  const full = Boolean(at && rt);
-  return {
-    mode: full ? 'full' : 'anonymous',
-    cookie: full ? COOKIE : '',
-    at,
-    rt,
-    cookieStatus: full ? 'unverified' : (COOKIE ? 'invalid' : 'missing'),
-    cookieFallbackReason: full
-      ? ''
-      : (COOKIE ? 'Cookie 缺少 at 或 rt' : '未配置 Cookie'),
-    pageSize: full ? 90 : 20,
-    maxPages: pageCap(full ? 'full' : 'anonymous', limits),
-    checked: false,
-    requests: 0,
-  };
+  if (!at || !rt) {
+    if (mode === 'cookie') {
+      throw new Error('ZHAOPIN_COOKIE 缺少 at 或 rt，无法使用 cookie 模式');
+    }
+    // auto + 不完整 Cookie：退回匿名，保持定时任务不中断。
+    client.cookieStatus = 'invalid';
+    client.cookieFallbackReason = 'Cookie 缺少 at 或 rt';
+    return client;
+  }
+
+  client.cookie = COOKIE;
+  client.at = at;
+  client.rt = rt;
+  client.cookieStatus = 'unverified';
+  client.pageSize = 90;
+  client.maxPages = pageCap('cookie', limits);
+  client.checked = false;
+  return client;
 }
 
 function asAnonymous(client, reason, limits) {
@@ -851,13 +918,13 @@ function asAnonymous(client, reason, limits) {
   return client;
 }
 
-async function fetchPage(client, city, keyword, pageIndex) {
+async function fetchPage(client, city, keyword, pageIndex, limits) {
   const query = new URLSearchParams({
     platform: '13',
     version: '0.0.0',
     _v: randomCacheBuster(),
   });
-  if (client.mode === 'full') {
+  if (client.mode === 'cookie') {
     query.set('at', client.at);
     query.set('rt', client.rt);
     query.set('x-zp-client-id', cookieMap(client.cookie).get('x-zp-client-id') || '');
@@ -873,9 +940,10 @@ async function fetchPage(client, city, keyword, pageIndex) {
     platform: 13,
     version: '0.0.0',
     eventScenario: 'pcSearchedSouSearch',
-    anonymous: client.mode === 'full' ? 0 : 1,
+    anonymous: client.mode === 'cookie' ? 0 : 1,
   };
 
+  await throttle(limits);
   client.requests += 1;
   const json = await requestJson(`${API_URL}?${query.toString()}`, {
     method: 'POST',
@@ -884,7 +952,7 @@ async function fetchPage(client, city, keyword, pageIndex) {
   });
 
   const data = json.data || {};
-  if (client.mode === 'full' && !client.checked) {
+  if (client.mode === 'cookie' && !client.checked) {
     client.checked = true;
     if (Number(data.count || 0) === 0 && (!Array.isArray(data.list) || data.list.length === 0)) {
       throw new AuthEmptyError('登录会话返回空结果');
@@ -1018,7 +1086,7 @@ function renderMarkdown({ targets, client, collectedAt, budgetExhausted, request
     `> 统计范围：${cityLabel} · ${jobLabel}  `,
     '> 数据来源：智联招聘公开职位接口  ',
     `> 采集时间：${shanghaiDateTime(collectedAt)}  `,
-    `> 采集方式：${client.mode === 'full' ? '登录会话接口' : '匿名接口（单关键词最多 100 条）'}`,
+    `> 采集方式：${client.mode === 'cookie' ? '登录会话接口' : '匿名公开接口（每关键词最多 100 条 · 每页 20 条）'}`,
     '',
   ];
 
@@ -1093,9 +1161,9 @@ function renderMarkdown({ targets, client, collectedAt, budgetExhausted, request
     '- 招聘平台数据可能存在延迟、重复或下架，最终以智联招聘页面为准。',
   );
 
-  if (client.mode !== 'full') {
+  if (client.mode !== 'cookie') {
     lines.push(
-      '- 本次使用匿名接口额度（每个关键词最多返回 100 条），结果可能未覆盖全部岗位。',
+      '- 本次使用匿名公开接口：每个关键词最多返回 100 条（每页 20 条），结果可能未覆盖全部岗位。',
     );
   }
 
@@ -1117,7 +1185,7 @@ async function collectTarget({ city, job, client, limits, requestLimit }) {
     }
     attemptedKeywords += 1;
 
-    let stalePages = 0;
+    let emptyPages = 0;
     let keywordHits = 0;
 
     for (let pageIndex = 1; pageIndex <= client.maxPages; pageIndex += 1) {
@@ -1128,9 +1196,9 @@ async function collectTarget({ city, job, client, limits, requestLimit }) {
 
       let page;
       try {
-        page = await fetchPage(client, city, keyword, pageIndex);
+        page = await fetchPage(client, city, keyword, pageIndex, limits);
       } catch (error) {
-        if (error instanceof AuthEmptyError && client.mode !== 'anonymous') {
+        if (error instanceof AuthEmptyError && client.mode === 'cookie') {
           asAnonymous(client, error.message, limits);
           pageIndex -= 1;
           continue;
@@ -1140,12 +1208,14 @@ async function collectTarget({ city, job, client, limits, requestLimit }) {
 
       if (page.list.length === 0) break;
 
-      let newest = 0;
+      let pageHasTargetDate = false;
       for (const raw of page.list) {
         const posting = normalizeJob(raw);
         if (!posting) continue;
         const date = posting.publishedAt ? shanghaiDate(posting.publishedAt) : '';
-        if (date === TARGET_DATE && isTargetCity(posting, city)) {
+        const onDate = date === TARGET_DATE;
+        if (onDate) pageHasTargetDate = true;
+        if (onDate && isTargetCity(posting, city)) {
           allJobsOnDate.add(posting.id);
           if (matchesJobTitle(posting.title, job)) {
             const previous = jobs.get(posting.id);
@@ -1159,18 +1229,16 @@ async function collectTarget({ city, job, client, limits, requestLimit }) {
             keywordHits += 1;
           }
         }
-        const ts = posting.publishedAt?.getTime() || 0;
-        if (ts > newest) newest = ts;
       }
 
-      const targetDateStart = new Date(
-        `${TARGET_DATE}T00:00:00+08:00`,
-      ).getTime();
-      const pageIsOld = newest > 0 && newest < targetDateStart;
-      stalePages = pageIsOld ? stalePages + 1 : 0;
+      // The endpoint sorts by publish time, so two consecutive pages without a
+      // single posting from the target date mean the rest is older. Checking
+      // "does this page contain today" instead of comparing timestamps also
+      // survives the slightly noisy ordering of the anonymous endpoint.
+      emptyPages = pageHasTargetDate ? 0 : emptyPages + 1;
 
       if (page.isEndPage === 1) break;
-      if (stalePages >= 2) break;
+      if (emptyPages >= 2) break;
 
       if (client.requests % 10 === 0) {
         console.error(
@@ -1178,11 +1246,6 @@ async function collectTarget({ city, job, client, limits, requestLimit }) {
             `keyword=${keyword} page=${pageIndex} jobs=${jobs.size}`,
         );
       }
-
-      await sleep(
-        limits.requestDelayMs +
-          Math.floor(Math.random() * (limits.requestJitterMs + 1)),
-      );
     }
 
     totalHits += keywordHits;
@@ -1286,6 +1349,9 @@ async function collect() {
   const summary = {
     date: TARGET_DATE,
     mode: client.mode,
+    modeReason: client.cookieFallbackReason,
+    pageSize: client.pageSize,
+    maxPages: client.maxPages,
     cookieStatus: client.cookieStatus,
     cookieFallbackReason: client.cookieFallbackReason,
     cookieConfigured: Boolean(COOKIE),

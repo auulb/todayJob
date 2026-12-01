@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Send a maintainer email when the Zhaopin login cookie stops working.
+"""Send a maintainer email when the Zhaopin collection run fails.
 
-The collect workflow writes a status JSON file after every run. This script
-reads that file, applies a cooldown, and sends a plain-text alert through SMTP.
+The collector now runs in anonymous mode, so there is no login cookie to
+refresh. The remaining failure mode is a hard stop: risk control code 2024,
+HTTP 403/429, a non-JSON security page, or a config error. Those leave the
+daily post missing, so the collect workflow calls this script on `failure()`.
 
 Required environment:
   SMTP_USERNAME        SMTP account, e.g. a QQ Mail address
   SMTP_PASSWORD        SMTP authorization code (never commit this)
   ALERT_EMAIL_TO       Recipient; defaults to SMTP_USERNAME
-  TODAYJOB_STATUS_FILE Path to the collect status JSON
 
 Optional environment:
   SMTP_HOST            Default: smtp.qq.com
   SMTP_PORT            Default: 465
-  ALERT_STATE_FILE     Default: .todayjob/cookie-alert.json
-  ALERT_COOLDOWN_DAYS  Default: 3
+  TODAYJOB_STATUS_FILE Path to the collect status JSON (may be missing)
+  ALERT_STATE_FILE     Default: .todayjob/collect-alert.json
+  ALERT_COOLDOWN_DAYS  Default: 1
   RUN_URL              Link to the workflow run, included in the email
-  COOKIE_HELPER_URL    Default: https://todayjob.vercel.app/cookie/
+  JOB_URL              Default: https://todayjob.vercel.app/
   REPO                 Default: auulb/todayJob
 """
 
@@ -34,7 +36,7 @@ from zoneinfo import ZoneInfo
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-DEFAULT_STATE_FILE = Path(".todayjob/cookie-alert.json")
+DEFAULT_STATE_FILE = Path(".todayjob/collect-alert.json")
 DEFAULT_STATUS_FILE = Path(".todayjob/last-run.json")
 
 
@@ -45,8 +47,12 @@ def env(name: str, default: str = "") -> str:
 def read_status() -> dict:
     path = Path(env("TODAYJOB_STATUS_FILE", str(DEFAULT_STATUS_FILE)))
     if not path.exists():
-        raise SystemExit(f"status file not found: {path}")
-    return json.loads(path.read_text(encoding="utf-8"))
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[alert] ignoring unreadable status file: {exc}")
+        return {}
 
 
 def should_skip_for_cooldown(state_file: Path, cooldown_days: int) -> bool:
@@ -74,8 +80,7 @@ def should_skip_for_cooldown(state_file: Path, cooldown_days: int) -> bool:
 
 def build_message(status: dict, test: bool) -> tuple[str, str]:
     repo = env("REPO", "auulb/todayJob")
-    helper_url = env("COOKIE_HELPER_URL", "https://todayjob.vercel.app/cookie/")
-    secrets_url = f"https://github.com/{repo}/settings/secrets/actions"
+    job_url = env("JOB_URL", "https://todayjob.vercel.app/")
     run_url = env("RUN_URL")
     now = datetime.now(SHANGHAI)
     date = status.get("date") or now.strftime("%Y-%m-%d")
@@ -84,35 +89,40 @@ def build_message(status: dict, test: bool) -> tuple[str, str]:
         subject = "[TodayJob] 邮件提醒测试"
         body = f"""这是一封 TodayJob 邮件提醒测试。
 
-如果你收到这封邮件，说明 SMTP 配置正常；以后智联招聘 Cookie 失效时，
-系统会向这个邮箱发送提醒。
+如果你收到这封邮件，说明 SMTP 配置正常。以后智联采集失败（风控 2024 /
+403 / 429 / 配置错误）时会向这个邮箱发送提醒，最多每天一次。
 
+模式：匿名采集（不需要 Cookie，也不需要定期扫码）
 测试时间：{now.strftime('%Y-%m-%d %H:%M:%S %Z')}
-Cookie 小工具：{helper_url}
-Secret 设置：{secrets_url}
+站点：{job_url}
 """
         return subject, body
 
-    reason = status.get("cookieFallbackReason") or "未提供原因"
-    subject = f"[TodayJob] 智联招聘 Cookie 需要更新（{date}）"
-    body = f"""TodayJob 今日采集时发现智联招聘登录 Cookie 已失效或配置不完整。
+    mode = status.get("mode") or "unknown"
+    subject = f"[TodayJob] 智联采集失败（{date}）"
+    body = f"""TodayJob 今天没有成功生成智联日报。
 
 日期：{date}
-采集模式：匿名模式（每个关键词最多 100 条）
-状态：{status.get('cookieStatus', 'unknown')}
-原因：{reason}
+采集模式：{mode}（匿名公开接口，不需要 Cookie）
 
-影响：今天的岗位覆盖可能不完整。请重新生成 Cookie 并更新 Secret。
+常见原因：
+1. 风控码 2024 / HTTP 403 / HTTP 429：出口 IP 被临时限流。
+   Actions runner 是机房 IP，判定可能比家宽更严。
+2. 接口返回了验证页而不是 JSON。
+3. collect.env 配置写错（城市、岗位、limits 超出硬上限）。
 
-操作步骤：
-1. 打开 Cookie 小工具：{helper_url}
-2. 在智联招聘登录后，点击“生成 Cookie”书签
-3. 复制 Cookie，更新 GitHub Secret：ZHAOPIN_COOKIE
-   {secrets_url}
+怎么处理：
+- 先看本次运行日志：{run_url or '（手动运行，无链接）'}
+- 如果是限流：隔几小时再手动运行 collect 工作流；
+  也可以降低 collect.env 里的 maxRequestsPerRun 或关键词数量。
+- 如果长期在 runner 上被拦：改为本地定时执行
+  `node scripts/collect.mjs`，把 content/post/<日期>/ 提交到仓库。
 
+今日日报可能在 {job_url} 缺失。
 本次运行：{run_url or '（手动运行，无链接）'}
+仓库：https://github.com/{repo}
 
-此提醒最多每 3 天发送一次；Cookie 更新成功后会停止。
+此提醒最多每 24 小时发送一次。
 """
     return subject, body
 
@@ -154,19 +164,10 @@ def send_email(subject: str, body: str) -> None:
 def main() -> int:
     test = "--test" in sys.argv
     dry_run = "--dry-run" in sys.argv
-    try:
-        status = read_status()
-    except SystemExit:
-        if not test:
-            raise
-        status = {}
-
-    if not test and status.get("cookieStatus") not in {"expired", "invalid"}:
-        print(f"[alert] cookie status is {status.get('cookieStatus')}; no email needed")
-        return 0
+    status = read_status()
 
     state_file = Path(env("ALERT_STATE_FILE", str(DEFAULT_STATE_FILE)))
-    cooldown_days = int(env("ALERT_COOLDOWN_DAYS", "3"))
+    cooldown_days = int(env("ALERT_COOLDOWN_DAYS", "1"))
     if not test and should_skip_for_cooldown(state_file, cooldown_days):
         return 0
 
@@ -183,7 +184,7 @@ def main() -> int:
         state = {
             "lastAlertAt": datetime.now(timezone.utc).isoformat(),
             "lastAlertDate": datetime.now(SHANGHAI).strftime("%Y-%m-%d"),
-            "cookieStatus": status.get("cookieStatus"),
+            "mode": status.get("mode"),
             "runUrl": env("RUN_URL"),
         }
         state_file.write_text(

@@ -44,12 +44,14 @@ jobs:
           TZ: Asia/Shanghai
           TODAYJOB_DATE: ${{ github.event.inputs.date }}
           TODAYJOB_ENV_FILE: collect.env
+          # 默认匿名采集，不需要任何 Cookie / 登录态，因此不需要再定期扫码。
+          # 万一想临时用登录态，把这个变量改成 cookie 并补充 ZHAOPIN_COOKIE Secret。
+          TODAYJOB_MODE: anonymous
           # Optional: Secrets override collect.env without committing private sets.
           TODAYJOB_CITIES: ${{ secrets.TODAYJOB_CITIES }}
           TODAYJOB_JOBS: ${{ secrets.TODAYJOB_JOBS }}
           TODAYJOB_LIMITS: ${{ secrets.TODAYJOB_LIMITS }}
           TODAYJOB_STATUS_FILE: ${{ runner.temp }}/todayjob-status.json
-          ZHAOPIN_COOKIE: ${{ secrets.ZHAOPIN_COOKIE }}
         run: node scripts/collect.mjs
 
       - name: Check collection status
@@ -59,17 +61,19 @@ jobs:
           set -euo pipefail
           file="$RUNNER_TEMP/todayjob-status.json"
           echo "mode=$(jq -r '.mode // "unknown"' "$file")" >> "$GITHUB_OUTPUT"
-          echo "cookie_status=$(jq -r '.cookieStatus // "unknown"' "$file")" >> "$GITHUB_OUTPUT"
-          echo "cookie_reason=$(jq -r '.cookieFallbackReason // ""' "$file")" >> "$GITHUB_OUTPUT"
           echo "requests=$(jq -r '.requests // 0' "$file")" >> "$GITHUB_OUTPUT"
           echo "request_limit=$(jq -r '.requestLimit // 0' "$file")" >> "$GITHUB_OUTPUT"
           echo "targets=$(jq -r '.targets | length' "$file")" >> "$GITHUB_OUTPUT"
+          echo "jobs=$(jq -r '.totalJobs // 0' "$file")" >> "$GITHUB_OUTPUT"
+          echo "::notice::mode=$(jq -r '.mode' "$file") jobs=$(jq -r '.totalJobs' "$file") requests=$(jq -r '.requests' "$file")/$(jq -r '.requestLimit' "$file")"
           if [ "$(jq -r '.budgetExhausted // false' "$file")" = "true" ]; then
             echo "::warning::Collection stopped at the request budget; the report may be partial."
           fi
 
-      - name: Email cookie expiry alert
-        if: steps.status.outputs.cookie_status == 'expired' || steps.status.outputs.cookie_status == 'invalid'
+      # No login cookie is involved any more, so the only thing worth an email is
+      # a hard failure (risk control 2024 / 403 / 429 / config error).
+      - name: Email collection failure alert
+        if: failure()
         continue-on-error: true
         env:
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
@@ -78,10 +82,11 @@ jobs:
           TODAYJOB_STATUS_FILE: ${{ runner.temp }}/todayjob-status.json
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REPO: ${{ github.repository }}
-          ALERT_COOLDOWN_DAYS: '3'
-        run: python3 scripts/send-cookie-alert.py
+          ALERT_COOLDOWN_DAYS: '1'
+        run: python3 scripts/send-collect-alert.py
 
       - name: Commit and push to main
+        if: steps.collect.outcome == 'success'
         env:
           TZ: Asia/Shanghai
         run: |
@@ -90,9 +95,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add content/post
-          if [ -f .todayjob/cookie-alert.json ]; then
-            git add .todayjob/cookie-alert.json
-          fi
           if git diff --cached --quiet; then
             echo "No new daily post to commit."
             exit 0

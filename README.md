@@ -3,6 +3,7 @@
 记录每天发布的目标城市、目标岗位。
 
 - 每天北京时间 **16:30** 生成 GitHub Trending 日报（日榜 / 周榜 / 月榜），**17:00** 采集招聘岗位，**17:30** 统一部署。
+- 智联招聘采集默认走**匿名公开接口**：不需要 Cookie、不需要扫码登录，可以长期无人值守。
 - 博客基于 [Hugo](https://gohugo.io/) + [Stack](https://github.com/CaiJimmy/hugo-theme-stack) 主题。
 - `main`：博客源码分支。
 - `gh-page`：Hugo 构建产物，由 Vercel 自动部署。
@@ -76,12 +77,13 @@ TODAYJOB_CITIES=[{"name":"厦门","code":"682"},{"name":"福州","code":"591","e
 默认值已经按保守策略设置，正常情况下不需要改。需要调整时，在 `collect.env` 中增加一行 `TODAYJOB_LIMITS`（JSON）：
 
 ```env
-TODAYJOB_LIMITS={"maxCities":3,"maxJobs":3,"maxTargets":9,"maxKeywordsPerJob":40,"maxPagesFull":4,"maxPagesAnonymous":5,"maxRequestsPerRun":180,"requestDelayMs":1000,"requestJitterMs":250,"targetCooldownMs":1500}
+TODAYJOB_LIMITS={"maxCities":3,"maxJobs":3,"maxTargets":9,"maxKeywordsPerJob":40,"maxPagesFull":4,"maxPagesAnonymous":5,"maxRequestsPerRun":300,"requestDelayMs":1000,"requestJitterMs":250,"targetCooldownMs":1500}
 ```
 
-- 请求串行，不并发；每次请求间隔 `1000ms` 加 `0–250ms` 随机抖动。
-- 每个“城市 × 岗位”组合最多 4 页（登录态）/ 5 页（匿名），每个岗位最多 40 个关键词。
-- 单次运行最多 180 次请求；达到上限会停止并生成带提示的部分日报。
+- 请求串行，不并发；每次请求之间至少间隔 `1000ms` 加 `0–250ms` 随机抖动（限速在请求层统一执行，换关键词、换页也不会突发）。
+- 每个“城市 × 岗位”组合最多 5 页（匿名）/ 4 页（cookie 模式），每个岗位最多 40 个关键词。
+- 匿名模式下，连续两页都没有当天岗位就停止翻页。
+- 单次运行最多 300 次请求；达到上限会停止并生成带提示的部分日报。
 - 城市最多 3 个、岗位最多 3 个、组合最多 9 个；超过会直接报错，不会静默放大请求量。
 - 遇到风控码 `2024`、HTTP `403` 或 `429` 立即停止，不重试。
 - 工作流设置了 `concurrency`，不会同时运行两次采集。
@@ -93,7 +95,7 @@ TODAYJOB_LIMITS={"maxCities":3,"maxJobs":3,"maxTargets":9,"maxKeywordsPerJob":40
 1. 本地把配置写到未跟踪的 `.env`，运行时设置 `TODAYJOB_ENV_FILE=.env`。
 2. GitHub Actions 中使用 Secrets：`TODAYJOB_CITIES`、`TODAYJOB_JOBS`、`TODAYJOB_LIMITS`。这些 Secrets 会覆盖 `collect.env`，不需要修改仓库文件。
 
-本地调试还可以用 `TODAYJOB_MAX_PAGES`、`TODAYJOB_MAX_REQUESTS` 覆盖分页和请求上限：
+本地调试还可以用 `TODAYJOB_MODE`、`TODAYJOB_MAX_PAGES`、`TODAYJOB_MAX_REQUESTS` 覆盖模式、分页和请求上限：
 
 ```bash
 TODAYJOB_ENV_FILE=.env TODAYJOB_MAX_REQUESTS=20 TODAYJOB_OUTPUT=/tmp/preview.md node scripts/collect.mjs
@@ -151,24 +153,31 @@ TODAYJOB_TRENDING_OUTPUT=/tmp/trending.md node scripts/collect-github-trending.m
 
 GitHub Trending 日报可以在 **trending** → **Run workflow** 手动采集；需要立即发布时，再手动运行 **deploy**。
 
-### 可选 Secret：`ZHAOPIN_COOKIE`
+### 采集模式：匿名（默认，无需 Cookie）
 
-智联招聘接口在匿名状态下每个关键词最多返回 100 条（每页 20 条）；携带有效的浏览器 Cookie 时，每个关键词最多可返回 1000 条（每页 90 条）。
+智联招聘的公开搜索接口在匿名状态下每个关键词最多返回 100 条（每页 20 条）；携带浏览器登录 Cookie 时才是 1000 条（每页 90 条）。登录态几天就过期，需要反复扫码，所以本仓库默认使用**匿名模式**：
 
-如需更完整的覆盖，在仓库 **Settings → Secrets and variables → Actions** 中添加 `ZHAOPIN_COOKIE`。推荐直接用 Cookie 小工具生成：
+| 模式 | 启用方式 | 每页 | 每关键词上限 | 需要维护 |
+| --- | --- | ---: | ---: | --- |
+| `anonymous`（默认） | 什么都不用配 | 20 | 100（5 页） | 不需要 |
+| `cookie` | `TODAYJOB_MODE=cookie` + `ZHAOPIN_COOKIE` | 90 | 1000 | Cookie 过期要重新扫码 |
+| `auto` | `TODAYJOB_MODE=auto` | 视是否配置 Cookie | 同上 | 可选 |
 
-1. 打开 <https://todayjob.vercel.app/cookie/>。
-2. 把「生成 Cookie」按钮拖到浏览器书签栏。
-3. 登录智联招聘后，在 `www.zhaopin.com` 页面点击该书签；弹窗会读取并验证 Cookie。
-4. 复制 Cookie，更新 `ZHAOPIN_COOKIE` Secret。
+匿名模式用“多关键词 + 多翻页”补覆盖：`collect.env` 里的 37 个开发关键词各自取 1~3 页（单个关键词 100 条上限已能覆盖当天结果，连续两页都没有当天岗位就停止）。日报正文会注明“匿名公开接口”以及覆盖范围的限制。
 
-工具只在 `zhaopin.com` 页面读取 Cookie，不会上传；至少需要 `at`、`rt`、`x-zp-client-id`。未配置时脚本会自动回退到匿名模式，并在文章末尾注明覆盖范围有限。
+`collect` 工作流已固定 `TODAYJOB_MODE: anonymous` 并不再注入 `ZHAOPIN_COOKIE`，所以推送到 `main` 后就不需要再扫码了。
 
-脚本会串行请求、自动限速、按职位 ID 去重；遇到接口返回风控码 `2024` 会立即停止，不会重试。
+想临时切回登录态（例如需要更完整的历史覆盖）：
 
-### Cookie 过期邮件提醒
+1. 在 **Settings → Secrets and variables → Actions** 添加 `ZHAOPIN_COOKIE`（至少包含 `at`、`rt`）。
+2. 把 `collect.yml` 里的 `TODAYJOB_MODE` 改为 `cookie`（或 `auto`），或本地用 `TODAYJOB_MODE=cookie node scripts/collect.mjs`。
+3. Cookie 小工具仍保留在 <https://todayjob.vercel.app/cookie/>，只在需要时使用；它只在 `zhaopin.com` 页面读取 Cookie，不会上传。
 
-当 `ZHAOPIN_COOKIE` 已配置但接口返回空结果（通常是登录过期）时，`collect` 工作流会在采集完成后发送邮件提醒，并附上重新生成 Cookie 的链接。提醒最多每 3 天发送一次，避免重复打扰；Cookie 更新成功后自动停止。
+脚本会串行请求、统一限速、按职位 ID 去重；遇到风控码 `2024`、HTTP `403` 或 `429` 会立即停止，不会重试。
+
+### 采集失败邮件提醒
+
+匿名模式下没有 Cookie 会过期，唯一的失败场景是硬性中断：风控码 `2024`、HTTP `403`/`429`、接口返回验证页，或 `collect.env` 配置越界。出现这些情况时，`collect` 工作流会发送一封提醒邮件（最多每天一次），邮件里写明排查方法和本次运行链接。
 
 在仓库 **Settings → Secrets and variables → Actions** 中添加：
 
@@ -186,7 +195,7 @@ GitHub Trending 日报可以在 **trending** → **Run workflow** 手动采集�
 SMTP_USERNAME=you@example.com \
 SMTP_PASSWORD='your-smtp-auth-code' \
 ALERT_EMAIL_TO=you@example.com \
-python3 scripts/send-cookie-alert.py --test
+python3 scripts/send-collect-alert.py --test
 ```
 
 ### 可选 Secret：`TODAYJOB_PAT`

@@ -9,7 +9,7 @@
 | 采集脚本 | `scripts/collect.mjs` | `scripts/job51/collect.mjs` |
 | 定时任务 | `.github/workflows/collect.yml`（17:00） | `.github/workflows/collect-51job.yml`（16:00） |
 | 文章路径 | `content/post/<日期>/index.md` | `content/post/51job-<日期>/index.md` |
-| 认证 | 需要 `ZHAOPIN_COOKIE` | 不需要任何 cookie / secret |
+| 认证 | 不需要任何 cookie / secret（匿名公开接口） | 不需要任何 cookie / secret |
 | 运行方式 | `fetch` 直连接口 | Playwright 驱动真 Chrome，页面内发 XHR |
 
 ## 为什么必须用浏览器
