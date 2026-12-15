@@ -75,3 +75,24 @@ jobs:
           user_name: 'github-actions[bot]'
           user_email: '41898282+github-actions[bot]@users.noreply.github.com'
           commit_message: 'deploy: ${{ github.sha }}'
+
+      - name: Build for GitHub Pages
+        run: hugo --gc --minify --baseURL 'https://auulb.github.io/todayJob/' --destination public-pages
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public-pages
+
+  pages:
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

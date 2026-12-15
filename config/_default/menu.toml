@@ -1,7 +1,7 @@
 [[main]]
     identifier = "home"
     name       = "首页"
-    url        = "/"
+    pageRef    = "/"
     weight     = -100
 
     [main.params]
@@ -10,7 +10,7 @@
 [[main]]
     identifier = "search"
     name       = "搜索"
-    url        = "/search/"
+    pageRef    = "/search"
     weight     = -95
 
     [main.params]
@@ -19,7 +19,7 @@
 [[main]]
     identifier = "archives"
     name       = "归档"
-    url        = "/archives/"
+    pageRef    = "/archives"
     weight     = -90
 
     [main.params]

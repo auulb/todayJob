@@ -37,7 +37,7 @@
 </head>
 <body>
   <main>
-    <a class="back" href="/">← 返回 TodayJob</a>
+    <a class="back" href="../">← 返回 TodayJob</a>
     <h1>一键生成智联招聘 Cookie</h1>
     <p class="lead">手动登录智联招聘后，用下面这个书签读取当前登录 Cookie，并直接验证是否有效。全程只在你的浏览器里完成。</p>
 
@@ -77,7 +77,7 @@
     </section>
   </main>
 
-  <script src="/cookie/bookmarklet.js"></script>
+  <script src="./bookmarklet.js"></script>
   <script>
     (function () {
       var code = '(' + todayJobCookieHelper.toString() + ')()';

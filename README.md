@@ -2,11 +2,13 @@
 
 记录每天发布的目标城市、目标岗位。
 
+[GitHub Pages](https://auulb.github.io/todayJob/) · [Vercel](https://todayjob.vercel.app/)
+
 - 每天北京时间 **16:30** 生成 GitHub Trending 日报（日榜 / 周榜 / 月榜），**17:00** 采集招聘岗位，**17:30** 统一部署。
 - 智联招聘采集默认走**匿名公开接口**：不需要 Cookie、不需要扫码登录，可以长期无人值守。
 - 博客基于 [Hugo](https://gohugo.io/) + [Stack](https://github.com/CaiJimmy/hugo-theme-stack) 主题。
 - `main`：博客源码分支。
-- `gh-page`：Hugo 构建产物，由 Vercel 自动部署。
+- `gh-page`：Hugo 构建产物，由 Vercel 自动部署。GitHub Pages 由同一工作流另行构建，资源路径使用 `/todayJob/`。
 
 ## 本地预览
 
