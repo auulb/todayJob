@@ -10,7 +10,7 @@
 [[main]]
     identifier = "search"
     name       = "搜索"
-    pageRef    = "/search"
+    pageRef    = "/page/search"
     weight     = -95
 
     [main.params]
@@ -19,7 +19,7 @@
 [[main]]
     identifier = "archives"
     name       = "归档"
-    pageRef    = "/archives"
+    pageRef    = "/page/archives"
     weight     = -90
 
     [main.params]
